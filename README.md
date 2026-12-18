@@ -1,102 +1,84 @@
-# mini-llm-runtime
+# A paged C++17 decoder
 
-A small C++17 decoder-only inference runtime built to make runtime concepts
-reviewable on CPU, ARM64 and CUDA. It is an engineering prototype, not a
-replacement for llama.cpp, vLLM or a vendor NPU runtime.
+The useful test here is whether a request still produces the same logits
+when another sequence finishes, its KV pages get recycled, and a different
+request takes its place. `tools/check.py` compares incremental decoding
+with a PyTorch forward pass over each complete prefix.
 
-## Implemented
+## Run the six requests
 
-- MINI01 binary checkpoint with explicit dimensions, length validation and
-  contiguous weight arena.
-- RMSNorm, RoPE, numerically stable Softmax, causal multi-head attention and
-  gated MLP.
-- Paged KV cache: fixed-size pages, admission reservation, page reuse and
-  teardown leak checks.
-- Continuous batching scheduler: new requests enter at tick boundaries while
-  shorter requests finish; `--trace` exports logits for reference comparison.
-- CPU projection backend and ARM64 NEON dot product.
-- CUDA projection backend using cuBLAS. Tensor parallel mode is implemented
-  behind NCCL when more than one visible GPU is available.
-- TTFT, TPOT, throughput, RSS, scratch, weight and KV memory reporting.
-- CPU sanitizer build, delayed-arrival scheduler test and PyTorch numerical
-  reference checks.
-- `tools/qwen.py` validates our RMSNorm and Q4_K dequantized key projection
-  against a real local `Qwen3.8-27B-UD-Q4_K_M.gguf`. It does not claim to run
-  the entire Qwen3.8 architecture: the model uses `qwen35` SSM/attention
-  blocks and multiple GGUF quantization formats.
+Linux, CMake 3.18+, Python with PyTorch and NumPy. The checkpoint is trained
+locally on byte-level copy, reverse and uppercase tasks. It has three layers,
+four heads, width 128 and a 128-token context. Training can also run on CPU.
 
-## Build
-
-Python tools require PyTorch and NumPy. `tools/qwen.py` additionally requires the `gguf` package. No checkpoints are distributed.
-
-```bash
+```sh
 python3 tools/model.py demo.bin --steps 2000
-cmake -S . -B build-cpu -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
-cmake --build build-cpu -j
+bash tools/build.sh
 ctest --test-dir build-cpu --output-on-failure
-
-# WSL2 + RTX 3090, CUDA 12.8
-NCCL_ROOT=$HOME/.local/lib/python3.10/site-packages/nvidia/nccl \
-  bash tools/build.sh cuda
-```
-
-## Run
-
-```bash
-./build-cpu/mini demo.bin --batch 3 --page 4 --pages 24 < tools/prompts.txt
-./build-cuda/mini demo.bin --cuda --batch 3 --page 4 --pages 24 < tools/prompts.txt
-./build-cpu/mini demo.bin --trace logits.bin < tools/prompts.txt
-```
-
-`--tp 2` on CPU simulates partitioned dot products. `--cuda --tp 2` requires two visible CUDA devices and a build with NCCL. The current
-machine exposes one RTX 3090, so the runtime rejects that request explicitly.
-
-## Verification
-
-```bash
 python3 tools/check.py build-cpu/mini demo.bin
-python3 tools/bench.py build-cpu/mini demo.bin
-python3 tools/qwen.py build-cpu/qwen_k /path/to/compatible.gguf
+build-cpu/mini demo.bin --batch 3 --page 4 --pages 24 < tools/prompts.txt
 ```
 
-## Verified results
+On the tested checkpoint the six outputs were `qwen`, `pihckcor`, `LINUX`,
+`llama`, `cba` and `TENSOR`. The 37 generated tokens include EOS. Training
+may vary by device. The reference test checks both the expected answers and
+all 256 logits at each generation step.
 
-The checkpoint was trained locally on the RTX 3090 using a synthetic byte-level
-copy/reverse/uppercase task. All CPU, CUDA and RK3588 runs selected the same
-37 greedy tokens as the PyTorch reference.
+### Admission and storage
 
-| Backend | TTFT median | TPOT median | Output throughput |
-| --- | ---: | ---: | ---: |
-| WSL2 x86 CPU | 8.55 ms | 0.371 ms | 2558 tok/s |
-| RTX 3090 projection backend | 79.26 ms | 1.18 ms | 334 tok/s |
-| RK3588 ARM NEON | 21.42 ms | 0.469 ms | 1310 tok/s |
+`Scheduler::submit` can run between ticks; see [the delayed arrival test](tests/arrival.cpp).
+The CLI queues stdin at EOF. Each tick advances one byte per active sequence,
+including during prompt ingestion. The scheduler reserves enough pages for
+the worst case before admitting a request. A large request at the front can
+therefore block smaller ones even when some physical pages are free.
 
-The CUDA result is slower because only projection GEMMs are offloaded and every
-layer copies activations between host and device. This is an intentional
-profiling result: a useful GPU backend must keep the full layer graph and KV
-cache on device.
+One FP32 KV page at `--page 4` costs `4 × 3 × 2 × 128 × 4 = 12,288` bytes.
+In the command above, the pool allocates 288 KiB up front. The run used
+12 of 24 pages at peak, admitted three replacements and returned all pages.
+`free_pages` tracks reuse inside the pool, not memory returned to Linux.
 
-Qwen Q4_K replay:
+### Why the RTX 3090 took longer
 
-```text
-blk.3.attn_norm.weight [5120] F32
-blk.3.attn_k.weight    [5120, 1024] Q4_K
-blk.3.attn_k_norm.weight [256] F32
-case 0 max_abs 3.39e-06
-case 1 max_abs 5.16e-06
-case 2 max_abs 3.17e-06
+```sh
+ARCH=86 bash tools/build.sh cuda
+python3 tools/check.py build-cuda/mini demo.bin --cuda
+python3 tools/bench.py build-cpu/mini demo.bin --warmup
+python3 tools/bench.py build-cuda/mini demo.bin --cuda
+python3 tools/bench.py build-cuda/mini demo.bin --cuda --warmup
 ```
 
-The installed local Ollama `qwen3.8:27b` model also generated a streaming
-answer through `tools/ollama_stream.py`; one short prompt measured
-`41.81 tok/s` server-side decode after a `7.51 s` load.
+WSL2, CUDA 12.8. `bench.py` uses 64 pages of four tokens, batch limit 3.
+Each row is the median of seven processes. TTFT and TPOT use the median
+request in each run. TTFT includes queue time; throughput includes prompt
+processing in the denominator but counts only generated tokens.
 
-## Known boundaries
+| Backend | TTFT ms | TPOT ms | Output tokens/s | Total ms |
+|---|---:|---:|---:|---:|
+| x86 CPU, warm | 8.81 | 0.378 | 2,578 | 14.35 |
+| CUDA projections, first pass | 79.35 | 1.142 | 345 | 107.34 |
+| CUDA projections, warm | 27.99 | 1.220 | 701 | 52.81 |
 
-- MINI01 uses a byte vocabulary and synthetic weights; it is not a Qwen
-  checkpoint loader.
-- CUDA currently offloads linear projections only. Attention, activation,
-  normalization and KV cache remain on CPU.
-- TP code requires at least two visible devices to validate NCCL collectives.
-- No sampling, tokenizer, speculative decoding, distributed scheduler,
-  quantized MINI01 weights, async device graph or production fault recovery.
+The first pass excludes loading the file and creating cuBLAS handles, but
+includes lazy weight uploads. `--warmup` replays the same workload before
+timing. TTFT dropped considerably; subsequent tokens didn't get faster.
+
+`gpu.cu` keeps weights on device. Activations still make a round trip for
+each of four projections per layer plus the output head. That's 13 host
+synchronizations per tick on one GPU, or 598 across 46 ticks. Attention,
+RoPE, RMSNorm, SwiGLU and KV pages stay on CPU. The timing alone cannot
+separate transfer cost from launch overhead.
+
+On AArch64, `src/ops.hpp` uses NEON dot products. An RK3588 trace matched
+the same 37 choices (maximum absolute logit difference 1.61e-5, rounded up).
+CPU `--tp 2` splits dot products locally. Setting `NCCL_ROOT` at CUDA build
+time enables `--cuda --tp 2`; the NCCL path compiled but hasn't run on two GPUs.
+
+## Separate Qwen weight check
+
+With Python `gguf` installed, run
+`python3 tools/qwen.py build-cpu/qwen_k /path/to/compatible.gguf`.
+This reads `blk.3` from a qwen35 GGUF with a 5120 → 1024 Q4_K key
+projection and 256-wide key normalization. Three synthetic inputs gave a
+maximum absolute difference of 5.16e-6 against dequantized PyTorch FP64.
+This checks one projection and two normalizations. Full Qwen generation
+in `tools/ollama_stream.py` uses a separate Ollama server.

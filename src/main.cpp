@@ -16,13 +16,18 @@ int main(int argc, char **argv) try {
   if (argc < 2)
     throw std::runtime_error(
         "mini MODEL [--cuda] [--batch N] [--tp N] [--page N] [--pages N] "
-        "[--new N] [--trace FILE] < prompts.txt");
+        "[--new N] [--warmup] [--trace FILE] < prompts.txt");
   int batch = 4, tp = 1, page = 8, pages = 32, limit = 16;
   bool cuda = false;
+  bool warmup = false;
   std::ofstream trace;
   std::string trace_path;
   for (int i = 2; i < argc; i++) {
     std::string arg = argv[i];
+    if (arg == "--warmup") {
+      warmup = true;
+      continue;
+    }
     if (arg == "--cuda") {
       cuda = true;
       continue;
@@ -40,7 +45,7 @@ int main(int argc, char **argv) try {
     else if (arg == "--new")
       limit = number(argv[i], 8192);
     else if (arg == "--trace") {
-      trace_path=argv[i];
+      trace_path = argv[i];
     } else
       throw std::runtime_error("unknown option " + arg);
   }
@@ -70,26 +75,42 @@ int main(int argc, char **argv) try {
 #endif
   } else
     op = std::make_unique<Host>(tp);
-  if(size_t(pages)*page*m.d*m.l*2*sizeof(float) > (size_t(1)<<32))
+  if (size_t(pages) * page * m.d * m.l * 2 * sizeof(float) > (size_t(1) << 32))
     throw std::runtime_error("KV pool exceeds the CLI budget of 4 GiB");
   Pool pool(pages, page, m.d, m.l);
   Engine engine(m, *op, pool, batch);
   Scheduler::Callback save;
   if (!trace_path.empty()) {
-    if(std::filesystem::exists(trace_path)&&std::filesystem::equivalent(trace_path,argv[1]))
+    if (std::filesystem::exists(trace_path) &&
+        std::filesystem::equivalent(trace_path, argv[1]))
       throw std::runtime_error("trace would overwrite model");
-    trace.exceptions(std::ios::badbit|std::ios::failbit);
-    trace.open(trace_path,std::ios::binary);
-    save=[&](size_t id,int step,const float*y){
-      uint32_t key[2]={uint32_t(id),uint32_t(step)};
-      trace.write(reinterpret_cast<const char*>(key),8);
-      trace.write(reinterpret_cast<const char*>(y),1024);
+    trace.exceptions(std::ios::badbit | std::ios::failbit);
+    trace.open(trace_path, std::ios::binary);
+    save = [&](size_t id, int step, const float *y) {
+      uint32_t key[2] = {uint32_t(id), uint32_t(step)};
+      trace.write(reinterpret_cast<const char *>(key), 8);
+      trace.write(reinterpret_cast<const char *>(y), 1024);
     };
   }
-  Scheduler scheduler(engine,limit);
-  for(auto& prompt:req)scheduler.submit(std::move(prompt));
-  while(!scheduler.empty())scheduler.tick(save);
-  double elapsed=scheduler.elapsed();
+  // Run the same arrival pattern so the same GEMM shapes and weights are hot.
+  double warmup_ms = 0;
+  if (warmup) {
+    Scheduler dry(engine, limit);
+    for (const auto &text : req)
+      dry.submit(text);
+    while (!dry.empty())
+      dry.tick();
+    warmup_ms = dry.elapsed();
+    if (pool.used || int(pool.free.size()) != pages)
+      throw std::runtime_error("warmup KV leak");
+    pool.peak = 0;
+  }
+  Scheduler scheduler(engine, limit);
+  for (auto &prompt : req)
+    scheduler.submit(std::move(prompt));
+  while (!scheduler.empty())
+    scheduler.tick(save);
+  double elapsed = scheduler.elapsed();
   if (pool.used || int(pool.free.size()) != pages)
     throw std::runtime_error("KV leak");
   size_t tokens = 0;
@@ -113,9 +134,11 @@ int main(int argc, char **argv) try {
   }
   rusage ru{};
   getrusage(RUSAGE_SELF, &ru);
-  std::cout << "backend=" << backend << " tp=" << tp << " steps=" << scheduler.steps
-            << " peak_batch=" << scheduler.peak_batch << " refills=" << scheduler.refills
-            << " peak_pages=" << pool.peak << " free_pages=" << pool.free.size()
+  std::cout << "backend=" << backend << " warmup_ms=" << warmup_ms
+            << " tp=" << tp << " steps=" << scheduler.steps
+            << " peak_batch=" << scheduler.peak_batch
+            << " refills=" << scheduler.refills << " peak_pages=" << pool.peak
+            << " free_pages=" << pool.free.size()
             << " kv_bytes=" << 4 * pool.data.size()
             << " weights_bytes=" << 4 * m.weights.size()
             << " scratch_bytes=" << engine.scratch_bytes()

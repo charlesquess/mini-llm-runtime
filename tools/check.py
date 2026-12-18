@@ -62,6 +62,8 @@ with TemporaryDirectory() as tmp:
             (6, 7, 5, prompts, 16), (2, 8, 17, ['a'*127, ''], 1)]:
         cmd = [args.model, '--batch', str(batch), '--page', str(page), '--pages', str(pages),
                '--new', str(limit), '--tp', str(args.tp), '--trace', str(trace)]
+        if batch == 3:
+            cmd.append('--warmup')
         res = run(cmd + (['--cuda'] if args.cuda else []), requests)
         assert res.returncode == 0, res.stderr
         summary = dict(x.split('=') for x in res.stdout.splitlines()[-1].split())
